@@ -257,6 +257,27 @@ uv run python transcribe_faster_whisper.py audio.m4a \
 uv run python transcribe_faster_whisper.py audio.m4a --vad_speech_pad 600
 ```
 
+##### 6. 数時間の長い音声（録りっぱなし等）
+
+録音を止め損ねた3〜5時間のファイルなど、`--long_audio_minutes`（デフォルト120分）を超える音声は
+自動で分割モードに切り替わります。VADで発話区間だけを検出し、区間ごとに切り出して逐次文字起こしするため、
+ファイル全体をメモリに展開せず、ピークメモリは「モデル＋1区間分」に抑えられます。
+
+```sh
+# 120分超なら自動で分割モード（指定不要）
+uv run python transcribe_faster_whisper.py long_recording.m4a
+
+# 1処理単位の上限を変更（デフォルト60分）
+uv run python transcribe_faster_whisper.py long_recording.m4a --max_segment_minutes 30
+
+# 分割を無効化して従来どおり一括処理
+uv run python transcribe_faster_whisper.py long_recording.m4a --long_audio_minutes 0
+```
+
+- タイムスタンプは元の時間軸で出力されます
+- 分割処理ではノイズ除去の自動適用は行いません（`--denoise` を指定すると区間ごとに適用）
+- `--diarize` との併用では、区間をまたぐと話者ラベルが変わる場合があります
+
 #### 主要オプション
 
 ##### 音声前処理オプション
@@ -293,6 +314,13 @@ uv run python transcribe_faster_whisper.py audio.m4a --vad_speech_pad 600
 `--vad_threshold` を指定しない場合、文字起こしの前に軽量なVADスキャン（54分の音声で30秒程度）を
 複数の閾値で実行し、取りこぼしがない範囲で最も無音を削れる閾値を自動選択します。
 これにより、小さい発話が無音扱いで欠落する問題と、無音区間を全て処理する非効率の両方を回避します。
+
+##### 長尺処理オプション
+
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `--long_audio_minutes` | この分数を超える音声を分割モードで処理（0で無効） | 120 |
+| `--max_segment_minutes` | 分割処理における1処理単位の上限（分） | 60 |
 
 ##### 出力オプション
 

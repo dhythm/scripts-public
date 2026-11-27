@@ -12,23 +12,30 @@ import numpy as np
 import pytest
 from pydub import AudioSegment
 
+import transcribe_faster_whisper as tfw
 from transcribe_faster_whisper import (
     FasterWhisperTranscriber,
     Qwen3ASRTranscriber,
     analyze_audio_levels,
     build_ffmpeg_extract_command,
+    build_ffmpeg_segment_command,
     build_speech_enhance_command,
     build_qwen_context,
     choose_vad_threshold,
     chunks_to_segments,
     compute_normalize_gain,
     find_changed_options,
+    group_speech_units,
+    merge_transcribe_results,
     normalize_peak,
+    offset_result_segments,
+    probe_duration_sec,
     recommend_preprocessing,
     resolve_denoise_plan,
     resolve_engine,
     resolve_diarization,
     resolve_model,
+    should_use_segmented_mode,
     speaker_segments_to_segments,
 )
 
@@ -587,3 +594,242 @@ class TestEnhanceWithSpeechCpp:
         transcriber = FasterWhisperTranscriber.__new__(FasterWhisperTranscriber)
         with pytest.raises(RuntimeError, match='model error'):
             transcriber.enhance_with_speech_cpp(tmp_path / 'in.wav', tmp_path, 're-use')
+
+
+class TestProbeDurationSec:
+    """ffprobe による再生時間取得のテスト"""
+
+    def test_parses_ffprobe_output(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            assert cmd[0] == 'ffprobe'
+            return subprocess.CompletedProcess(cmd, 0, stdout='  7234.56\n', stderr='')
+
+        monkeypatch.setattr(subprocess, 'run', fake_run)
+        assert probe_duration_sec(tmp_path / 'a.wav') == pytest.approx(7234.56)
+
+    def test_ffprobe_failure_returns_none(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            raise subprocess.CalledProcessError(1, cmd, stderr='bad file')
+
+        monkeypatch.setattr(subprocess, 'run', fake_run)
+        assert probe_duration_sec(tmp_path / 'a.wav') is None
+
+    def test_missing_ffprobe_returns_none(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            raise FileNotFoundError('ffprobe')
+
+        monkeypatch.setattr(subprocess, 'run', fake_run)
+        assert probe_duration_sec(tmp_path / 'a.wav') is None
+
+    def test_unparsable_output_returns_none(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout='N/A\n', stderr='')
+
+        monkeypatch.setattr(subprocess, 'run', fake_run)
+        assert probe_duration_sec(tmp_path / 'a.wav') is None
+
+
+class TestShouldUseSegmentedMode:
+    """長尺モード発動判定のテスト"""
+
+    def test_over_threshold_uses_segmented(self):
+        assert should_use_segmented_mode(7300.0, 120.0) is True
+
+    def test_under_threshold_uses_normal_path(self):
+        assert should_use_segmented_mode(3600.0, 120.0) is False
+
+    def test_unknown_duration_falls_back(self):
+        assert should_use_segmented_mode(None, 120.0) is False
+
+    def test_zero_threshold_disables_segmentation(self):
+        assert should_use_segmented_mode(99999.0, 0) is False
+
+
+class TestBuildFfmpegSegmentCommand:
+    """区間切り出しffmpegコマンド組み立てのテスト"""
+
+    def test_seeks_and_limits_duration(self):
+        cmd = build_ffmpeg_segment_command(Path('in.m4a'), Path('out.wav'), 100.0, 60.0)
+        assert cmd[cmd.index('-ss') + 1] == '100.000'
+        assert cmd[cmd.index('-t') + 1] == '60.000'
+        assert cmd[cmd.index('-ar') + 1] == '16000'
+        assert cmd[cmd.index('-ac') + 1] == '1'
+        assert cmd[-1] == 'out.wav'
+
+
+class TestGroupSpeechUnits:
+    """VAD発話区間を処理単位にまとめるロジックのテスト"""
+
+    def test_empty_input(self):
+        assert group_speech_units([], 3600, 30) == []
+
+    def test_close_windows_merge_into_one_unit(self):
+        """merge_gap 以内の発話は同じ処理単位にまとめる"""
+        units = group_speech_units([(0, 10), (15, 25), (40, 50)], 3600, 30)
+        assert units == [(0, 50)]
+
+    def test_distant_windows_split(self):
+        """merge_gap を超える無音を挟む発話は別単位にする"""
+        units = group_speech_units([(0, 10), (1000, 1010)], 3600, 30)
+        assert units == [(0, 10), (1000, 1010)]
+
+    def test_splits_at_silence_when_exceeding_max(self):
+        """結合すると上限を超える場合は発話の切れ目（無音）で分割する"""
+        # 0-100 と 101-3700 は近いが、結合すると 3700秒 > max(3600) になる
+        units = group_speech_units([(0, 100), (101, 3700)], 3600, 30)
+        assert units == [(0, 100), (101, 3700)]
+
+    def test_oversized_single_window_is_hard_split(self):
+        """1つの発話区間が上限より長い場合のみ強制分割する"""
+        units = group_speech_units([(0, 5000)], 3600, 30)
+        assert units == [(0, 3600), (3600, 5000)]
+
+    def test_overlapping_windows_do_not_duplicate(self):
+        """パディングで重なった区間は重複音声を切り出さない"""
+        units = group_speech_units([(0, 100), (90, 120)], 60, 30)
+        assert units == [(0, 60), (60, 120)]
+
+    def test_invalid_max_raises(self):
+        with pytest.raises(ValueError):
+            group_speech_units([(0, 10)], 0, 30)
+
+
+class TestOffsetResultSegments:
+    """分割区間の結果を元の時間軸に戻すテスト"""
+
+    def test_offsets_segment_and_word_timestamps(self):
+        result = {
+            'text': 'はい。',
+            'segments': [{
+                'id': 1, 'start': 1.0, 'end': 2.0, 'text': 'はい。',
+                'words': [{'word': 'はい', 'start': 1.0, 'end': 1.5, 'probability': 0.9}],
+            }],
+        }
+        shifted = offset_result_segments(result, 600.0)
+        assert shifted['segments'][0]['start'] == 601.0
+        assert shifted['segments'][0]['end'] == 602.0
+        assert shifted['segments'][0]['words'][0]['start'] == 601.0
+        # 元の結果は変更しない
+        assert result['segments'][0]['start'] == 1.0
+
+    def test_preserves_text_and_speaker(self):
+        result = {
+            'text': 'はい。',
+            'segments': [{'id': 1, 'start': 0.0, 'end': 1.0, 'text': 'はい。', 'speaker': 'SPEAKER_00'}],
+        }
+        shifted = offset_result_segments(result, 10.0)
+        assert shifted['segments'][0]['speaker'] == 'SPEAKER_00'
+        assert shifted['text'] == 'はい。'
+
+
+class TestMergeTranscribeResults:
+    """分割文字起こし結果の結合テスト"""
+
+    def test_concatenates_and_renumbers(self):
+        partials = [
+            {'text': 'こんにちは。', 'language': 'ja', 'language_probability': 0.9,
+             'segments': [{'id': 1, 'start': 0.0, 'end': 1.0, 'text': 'こんにちは。'}]},
+            {'text': 'どうも。', 'language': 'ja', 'language_probability': 0.9,
+             'segments': [{'id': 1, 'start': 100.0, 'end': 101.0, 'text': 'どうも。'}]},
+        ]
+        merged = merge_transcribe_results(partials, duration=200.0, duration_after_vad=2.0)
+        assert merged['text'] == 'こんにちは。どうも。'
+        assert [s['id'] for s in merged['segments']] == [1, 2]
+        assert merged['segments'][1]['start'] == 100.0
+        assert merged['duration'] == 200.0
+        assert merged['duration_after_vad'] == 2.0
+        assert merged['language'] == 'ja'
+
+    def test_empty_partials(self):
+        merged = merge_transcribe_results([], duration=100.0, duration_after_vad=0.0)
+        assert merged['text'] == ''
+        assert merged['segments'] == []
+        assert merged['duration'] == 100.0
+
+
+class TestTranscribeSegmented:
+    """分割文字起こしフローの結合テスト（外部依存はモック）"""
+
+    def test_transcribes_each_unit_with_offsets(self, tmp_path, monkeypatch):
+        sr = 16000
+        monkeypatch.setattr(tfw, 'decode_audio', lambda path, sampling_rate: np.zeros(sr, dtype=np.float32))
+        # 発話が 100-200秒 と 5000-5100秒 にある（サンプル単位で返す）
+        windows = [
+            {'start': 100 * sr, 'end': 200 * sr},
+            {'start': 5000 * sr, 'end': 5100 * sr},
+        ]
+        monkeypatch.setattr(tfw, 'get_speech_timestamps', lambda audio, options: windows)
+
+        ffmpeg_calls = []
+
+        def fake_run(cmd, **kwargs):
+            ffmpeg_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        monkeypatch.setattr(subprocess, 'run', fake_run)
+
+        transcriber = FasterWhisperTranscriber.__new__(FasterWhisperTranscriber)
+        transcriber.model_name, transcriber.device = 'base', 'cpu'
+        seen = []
+
+        def fake_run_model(wav_path, **kwargs):
+            seen.append(Path(wav_path).name)
+            return {
+                'text': 'テスト。',
+                'segments': [{'id': 1, 'start': 0.0, 'end': 1.0, 'text': 'テスト。'}],
+                'language': 'ja', 'language_probability': 0.9,
+            }
+
+        transcriber._run_model = fake_run_model
+
+        result = transcriber._transcribe_segmented(
+            tmp_path / 'long.wav',
+            duration_sec=7200.0,
+            language='ja',
+            task='transcribe',
+            vad_parameters={},
+            use_reuse=False,
+            denoise_engine='noisereduce',
+            normalize=False,
+            gain_db=0,
+            denoise=False,
+            noise_reduce_amount=0.8,
+            max_segment_minutes=60.0,
+        )
+
+        # 2つの処理単位ごとにffmpeg切り出しと推論が走る
+        assert len(ffmpeg_calls) == 2
+        assert ffmpeg_calls[0][ffmpeg_calls[0].index('-ss') + 1] == '100.000'
+        assert ffmpeg_calls[1][ffmpeg_calls[1].index('-ss') + 1] == '5000.000'
+        assert len(seen) == 2
+        # セグメントのタイムスタンプが元の時間軸に戻っている
+        assert result['segments'][0]['start'] == 100.0
+        assert result['segments'][1]['start'] == 5000.0
+        assert result['text'] == 'テスト。テスト。'
+        assert result['duration'] == 7200.0
+
+    def test_no_speech_returns_empty_result(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tfw, 'decode_audio', lambda path, sampling_rate: np.zeros(16000, dtype=np.float32))
+        monkeypatch.setattr(tfw, 'get_speech_timestamps', lambda audio, options: [])
+
+        transcriber = FasterWhisperTranscriber.__new__(FasterWhisperTranscriber)
+        transcriber.model_name, transcriber.device = 'base', 'cpu'
+        transcriber._run_model = lambda *a, **k: pytest.fail('推論が呼ばれてはいけない')
+
+        result = transcriber._transcribe_segmented(
+            tmp_path / 'silent.wav',
+            duration_sec=7200.0,
+            language='ja',
+            task='transcribe',
+            vad_parameters={},
+            use_reuse=False,
+            denoise_engine='noisereduce',
+            normalize=False,
+            gain_db=0,
+            denoise=False,
+            noise_reduce_amount=0.8,
+            max_segment_minutes=60.0,
+        )
+        assert result['text'] == ''
+        assert result['segments'] == []
+        assert result['duration'] == 7200.0

@@ -49,6 +49,17 @@ NORMALIZE_TARGET_PEAK_DBFS = -3.0
 DENOISE_ENGINES = ['noisereduce', 're-use', 're-use-laughter']
 DEFAULT_DENOISE_ENGINE = 'noisereduce'
 
+# 長尺モード。この分数を超える音声はVADで発話区間に分割して逐次文字起こしし、
+# ファイル全体をメモリに載せる前処理を避ける。0で無効
+DEFAULT_LONG_AUDIO_MINUTES = 120.0
+# 1処理単位の上限（分）。これを超える発話の連続は無音の境界で分割する
+DEFAULT_MAX_SEGMENT_MINUTES = 60.0
+# この秒数以内の無音であれば、隣接する発話区間を1つの処理単位にまとめる
+SEGMENT_MERGE_GAP_SEC = 30.0
+# 分割用VADの最大発話長。無音が続かない限りこの長さで発話区間を区切らせ、
+# 上限超過時の強制分割（発話の途中切断）を減らす
+SEGMENT_VAD_MAX_SPEECH_SEC = 300.0
+
 
 def build_ffmpeg_extract_command(
     input_path: Path,
@@ -275,6 +286,192 @@ def choose_vad_threshold(
         return max(qualified)
     # 数値誤差等でどれも満たさない場合は最も低い閾値（最大検出）を返す
     return min(threshold for threshold, _ in scan_results)
+
+
+def probe_duration_sec(media_path: Path) -> Optional[float]:
+    """
+    ffprobeでメディアの長さ(秒)を取得する
+
+    ffprobeがない・形式を読めないなど取得に失敗した場合はNoneを返す。
+    """
+    cmd = [
+        'ffprobe',
+        '-v', 'error',
+        '-show_entries', 'format=duration',
+        '-of', 'default=noprint_wrappers=1:nokey=1',
+        str(media_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def should_use_segmented_mode(
+    duration_sec: Optional[float],
+    threshold_minutes: float
+) -> bool:
+    """
+    長尺モード（発話区間ごとの分割文字起こし）を使うか判定する
+
+    長さが取得できない場合は従来どおり一括処理にフォールバックする。
+    threshold_minutes を0以下にすると分割を無効化できる。
+    """
+    if duration_sec is None or threshold_minutes <= 0:
+        return False
+    return duration_sec > threshold_minutes * 60
+
+
+def build_ffmpeg_segment_command(
+    input_path: Path,
+    output_path: Path,
+    start_sec: float,
+    duration_sec: float
+) -> List[str]:
+    """指定区間をモノラル16kHzのWAVとして切り出すffmpegコマンドを組み立てる"""
+    return [
+        'ffmpeg',
+        '-ss', f'{start_sec:.3f}',
+        '-t', f'{duration_sec:.3f}',
+        '-i', str(input_path),
+        '-vn',                    # 映像なし
+        '-acodec', 'pcm_s16le',   # 16bit PCM
+        '-ar', '16000',           # Whisperの推奨サンプルレート
+        '-ac', '1',               # モノラル
+        '-y',                     # 上書き確認なし
+        str(output_path)
+    ]
+
+
+def group_speech_units(
+    speech_windows: List[tuple],
+    max_segment_sec: float,
+    merge_gap_sec: float
+) -> List[tuple]:
+    """
+    VADの発話区間(秒)を文字起こしの処理単位にまとめる
+
+    merge_gap_sec 以内の間隔で並ぶ発話は同じ単位にまとめ、単位の長さが
+    max_segment_sec を超える場合は発話の切れ目（無音）で分割する。
+    1つの発話区間が上限より長い場合に限り、発話中で強制分割する。
+
+    Args:
+        speech_windows: (開始秒, 終了秒) のリスト。時系列順を前提とする
+        max_segment_sec: 1処理単位の上限秒数
+        merge_gap_sec: これ以下の無音は単位内に含める
+
+    Returns:
+        (開始秒, 終了秒) の処理単位リスト
+    """
+    if max_segment_sec <= 0:
+        raise ValueError(f"max_segment_secは正の値を指定してください: {max_segment_sec}")
+
+    units = []
+    for start, end in speech_windows:
+        if end <= start:
+            continue
+        if units:
+            prev_start, prev_end = units[-1]
+            if start - prev_end <= merge_gap_sec and end - prev_start <= max_segment_sec:
+                units[-1] = (prev_start, end)
+                continue
+            # パディングで重なった区間は重複して切り出さないよう開始位置を詰める
+            start = max(start, prev_end)
+            if end <= start:
+                continue
+        # 上限より長い単一区間は発話中であっても分割してメモリ使用量を守る
+        while end - start > max_segment_sec:
+            units.append((start, start + max_segment_sec))
+            start += max_segment_sec
+        units.append((start, end))
+    return units
+
+
+def offset_result_segments(result: Dict, offset_sec: float) -> Dict:
+    """
+    分割区間の文字起こし結果を元の時間軸に戻す
+
+    セグメントと単語タイムスタンプにオフセットを加えた結果のコピーを返す。
+    元の結果は変更しない。
+    """
+    shifted = dict(result)
+    segments = []
+    for seg in result.get('segments', []):
+        new_seg = dict(seg)
+        new_seg['start'] = seg['start'] + offset_sec
+        new_seg['end'] = seg['end'] + offset_sec
+        if seg.get('words'):
+            new_seg['words'] = [
+                {**word, 'start': word['start'] + offset_sec, 'end': word['end'] + offset_sec}
+                for word in seg['words']
+            ]
+        segments.append(new_seg)
+    shifted['segments'] = segments
+    return shifted
+
+
+def merge_transcribe_results(
+    partials: List[Dict],
+    duration: float,
+    duration_after_vad: float
+) -> Dict:
+    """
+    分割文字起こしの結果を1つに結合する
+
+    セグメントのidは1から振り直す。言語情報は最初に得られた値を使う。
+    """
+    text_parts = []
+    segments = []
+    language = None
+    language_probability = None
+    for partial in partials:
+        text_parts.append(partial['text'])
+        for seg in partial.get('segments', []):
+            new_seg = dict(seg)
+            new_seg['id'] = len(segments) + 1
+            segments.append(new_seg)
+        if language is None and partial.get('language'):
+            language = partial['language']
+            language_probability = partial.get('language_probability')
+    return {
+        'text': ''.join(text_parts),
+        'segments': segments,
+        'language': language,
+        'language_probability': language_probability,
+        'duration': duration,
+        'duration_after_vad': duration_after_vad,
+        'all_language_probs': None,
+    }
+
+
+def speech_durations_for_thresholds(
+    audio: np.ndarray,
+    sampling_rate: int,
+    thresholds: List[float],
+    vad_parameters: Dict
+) -> List[tuple]:
+    """
+    デコード済み音声に対してVADのみを閾値別に実行し、検出音声量を計測する
+
+    Returns:
+        (閾値, 検出音声秒数) のリスト
+    """
+    results = []
+    for threshold in thresholds:
+        options = VadOptions(
+            threshold=threshold,
+            min_speech_duration_ms=vad_parameters.get('min_speech_duration_ms', 50),
+            min_silence_duration_ms=vad_parameters.get('min_silence_duration_ms', 800),
+            speech_pad_ms=vad_parameters.get('speech_pad_ms', 800),
+        )
+        timestamps = get_speech_timestamps(audio, vad_options=options)
+        speech_sec = sum(t['end'] - t['start'] for t in timestamps) / sampling_rate
+        results.append((threshold, speech_sec))
+    return results
 
 
 def chunks_to_segments(chunks: Optional[List[Dict]]) -> List[Dict]:
@@ -602,20 +799,7 @@ class FasterWhisperTranscriber:
         """
         sampling_rate = 16000
         audio = decode_audio(str(wav_path), sampling_rate=sampling_rate)
-
-        results = []
-        for threshold in thresholds:
-            options = VadOptions(
-                threshold=threshold,
-                min_speech_duration_ms=vad_parameters.get('min_speech_duration_ms', 50),
-                min_silence_duration_ms=vad_parameters.get('min_silence_duration_ms', 800),
-                speech_pad_ms=vad_parameters.get('speech_pad_ms', 800),
-            )
-            timestamps = get_speech_timestamps(audio, vad_options=options)
-            speech_sec = sum(t['end'] - t['start'] for t in timestamps) / sampling_rate
-            results.append((threshold, speech_sec))
-
-        return results
+        return speech_durations_for_thresholds(audio, sampling_rate, thresholds, vad_parameters)
 
     def _auto_select_vad_threshold(
         self,
@@ -629,10 +813,29 @@ class FasterWhisperTranscriber:
         """
         fallback_threshold = 0.20
         try:
+            sampling_rate = 16000
+            audio = decode_audio(str(wav_path), sampling_rate=sampling_rate)
+        except Exception as e:
+            print(f"警告: VAD事前スキャン用のデコードに失敗しました ({e})。"
+                  f"閾値 {fallback_threshold} を使用します。")
+            return fallback_threshold
+        return self._auto_select_vad_threshold_on_audio(
+            audio, sampling_rate, vad_parameters
+        )
+
+    def _auto_select_vad_threshold_on_audio(
+        self,
+        audio: np.ndarray,
+        sampling_rate: int,
+        vad_parameters: Dict
+    ) -> float:
+        """デコード済み音声に対してVAD閾値を自動選択し、結果を表示する"""
+        fallback_threshold = 0.20
+        try:
             print("VAD閾値を自動選択中（事前スキャン）...")
             scan_start = time.time()
-            scan_results = self.scan_vad_speech_durations(
-                wav_path, VAD_THRESHOLD_CANDIDATES, vad_parameters
+            scan_results = speech_durations_for_thresholds(
+                audio, sampling_rate, VAD_THRESHOLD_CANDIDATES, vad_parameters
             )
             chosen = choose_vad_threshold(scan_results)
 
@@ -774,7 +977,174 @@ class FasterWhisperTranscriber:
             'removed_duration': removed_duration,
             'reduction_percent': reduction_percent,
         }
-    
+
+    def _transcribe_segmented(
+        self,
+        audio_path: Path,
+        duration_sec: float,
+        *,
+        language: Optional[str] = None,
+        task: str = 'transcribe',
+        beam_size: int = 5,
+        best_of: int = 5,
+        patience: float = 1.0,
+        length_penalty: float = 1.0,
+        temperature: Union[float, List[float]] = 0.0,
+        compression_ratio_threshold: float = 2.4,
+        log_prob_threshold: float = -1.0,
+        no_speech_threshold: float = 0.9,
+        initial_prompt: Optional[str] = None,
+        hotwords: Optional[str] = None,
+        condition_on_previous_text: bool = True,
+        word_timestamps: bool = False,
+        vad_filter: bool = True,
+        vad_parameters: Optional[Dict] = None,
+        vad_auto_threshold: bool = True,
+        use_reuse: bool = False,
+        denoise_engine: str = DEFAULT_DENOISE_ENGINE,
+        normalize: bool = True,
+        gain_db: float = 0,
+        denoise: Optional[bool] = False,
+        noise_reduce_amount: float = 0.8,
+        max_segment_minutes: float = DEFAULT_MAX_SEGMENT_MINUTES
+    ) -> Dict:
+        """
+        発話区間ごとに分割して逐次文字起こしする（長尺モード）
+
+        全体のデコードはVADスキャンの1回に留め、前処理と推論は区間ごとに
+        切り出した音声に対して行う。メモリ使用量が「モデル＋1区間分」に
+        頭打ちになるため、数時間の録音でもマシンを圧迫しない。
+        """
+        print(f"音声が長いため（{self._format_timestamp(duration_sec)}）、"
+              "発話区間ごとに分割して逐次文字起こしします。")
+        if getattr(self, 'diarization', None):
+            print("警告: 分割処理では話者分離が区間ごとに行われるため、"
+                  "同一人物でも区間をまたぐと話者ラベルが変わる場合があります。")
+
+        sampling_rate = 16000
+        audio = decode_audio(str(audio_path), sampling_rate=sampling_rate)
+
+        # レベル解析は警告表示のみ。ノイズ除去は区間ごとの適用になるため自動判定しない
+        try:
+            stats = analyze_audio_levels(audio, sampling_rate)
+            rec = recommend_preprocessing(stats)
+            print(f"  ピーク: {stats['peak_dbfs']:.1f} dBFS / "
+                  f"発話レベル: {stats['speech_level_dbfs']:.1f} dBFS / "
+                  f"背景ノイズ: {stats['noise_floor_dbfs']:.1f} dBFS")
+            print(f"  SN比: {stats['snr_db']:.1f} dB / "
+                  f"クリップ率: {stats['clipping_ratio']:.3%}")
+            for warning in rec['warnings']:
+                print(f"  警告: {warning}")
+            if rec['denoise'] and denoise is not True:
+                print("  → ノイズが大きい音声ですが、メモリ使用量を抑えるため"
+                      "分割処理ではノイズ除去を自動適用しません。")
+                print("    必要な場合は --denoise を指定してください（区間ごとに適用されます）。")
+        except Exception as e:
+            print(f"警告: 音声レベルの解析に失敗しました ({e})。")
+
+        # 分割用VADパラメータ。発話の途中切断を減らすため最大発話長でも区切る
+        seg_vad_parameters = dict(vad_parameters) if vad_parameters else {}
+        seg_vad_parameters.setdefault('min_speech_duration_ms', 50)
+        seg_vad_parameters.setdefault('min_silence_duration_ms', 800)
+        seg_vad_parameters.setdefault('speech_pad_ms', 800)
+        seg_vad_parameters.setdefault('max_speech_duration_s', SEGMENT_VAD_MAX_SPEECH_SEC)
+        if 'threshold' not in seg_vad_parameters:
+            if vad_auto_threshold:
+                seg_vad_parameters['threshold'] = self._auto_select_vad_threshold_on_audio(
+                    audio, sampling_rate, seg_vad_parameters
+                )
+            else:
+                seg_vad_parameters['threshold'] = 0.20
+        print(f"分割用VADパラメータ: threshold={seg_vad_parameters['threshold']}")
+
+        speech_timestamps = get_speech_timestamps(
+            audio, VadOptions(**seg_vad_parameters)
+        )
+        del audio  # 推論前にデコード済み配列を解放する
+
+        windows = [
+            (t['start'] / sampling_rate, t['end'] / sampling_rate)
+            for t in speech_timestamps
+        ]
+        units = group_speech_units(
+            windows, max_segment_minutes * 60, SEGMENT_MERGE_GAP_SEC
+        )
+        speech_sec = sum(end - start for start, end in units)
+        print(f"発話区間: {len(windows)}件 → 処理単位: {len(units)}件 "
+              f"（実質 {speech_sec/60:.1f}分 / 全{duration_sec/60:.1f}分）")
+        if not units:
+            print("警告: 音声区間が検出されませんでした。")
+            return merge_transcribe_results([], duration_sec, 0.0)
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="whisper_segments_"))
+        partials = []
+        try:
+            for i, (start, end) in enumerate(units, 1):
+                print(f"区間 {i}/{len(units)}: "
+                      f"{self._format_timestamp(start)} - {self._format_timestamp(end)}")
+                seg_wav = temp_dir / f"segment_{i:04d}.wav"
+                try:
+                    subprocess.run(
+                        build_ffmpeg_segment_command(
+                            audio_path, seg_wav, start, end - start
+                        ),
+                        capture_output=True, text=True, check=True
+                    )
+                except subprocess.CalledProcessError as e:
+                    raise RuntimeError(f"区間の切り出しに失敗しました: {e.stderr}")
+                except FileNotFoundError:
+                    raise RuntimeError(
+                        "ffmpegが見つかりません。ffmpegをインストールしてください。\n"
+                        "macOS: brew install ffmpeg"
+                    )
+
+                target = seg_wav
+                if use_reuse:
+                    target = self.enhance_with_speech_cpp(seg_wav, temp_dir, denoise_engine)
+
+                # 区間ごとの前処理（区間長で頭打ちのためメモリは限定される）
+                if denoise or gain_db != 0 or normalize:
+                    segment_audio = AudioSegment.from_file(str(target))
+                    if denoise:
+                        segment_audio = self.apply_noise_reduction(
+                            segment_audio,
+                            reduce_amount=noise_reduce_amount,
+                            stationary=False
+                        )
+                    if gain_db != 0:
+                        segment_audio = segment_audio + gain_db
+                    if normalize:
+                        segment_audio = normalize_peak(segment_audio)
+                    target = temp_dir / f"segment_{i:04d}_processed.wav"
+                    segment_audio.export(str(target), format='wav')
+
+                partial = self._run_model(
+                    target,
+                    language=language,
+                    task=task,
+                    beam_size=beam_size,
+                    best_of=best_of,
+                    patience=patience,
+                    length_penalty=length_penalty,
+                    temperature=temperature,
+                    compression_ratio_threshold=compression_ratio_threshold,
+                    log_prob_threshold=log_prob_threshold,
+                    no_speech_threshold=no_speech_threshold,
+                    initial_prompt=initial_prompt,
+                    hotwords=hotwords,
+                    condition_on_previous_text=condition_on_previous_text,
+                    word_timestamps=word_timestamps,
+                    vad_filter=vad_filter,
+                    vad_parameters=vad_parameters
+                )
+                partials.append(offset_result_segments(partial, start))
+                seg_wav.unlink(missing_ok=True)
+        finally:
+            import shutil
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        return merge_transcribe_results(partials, duration_sec, speech_sec)
+
     def transcribe(
         self,
         audio_path: Union[str, Path],
@@ -799,7 +1169,9 @@ class FasterWhisperTranscriber:
         gain_db: float = 0,
         denoise: Optional[bool] = False,
         noise_reduce_amount: float = 0.8,
-        denoise_engine: str = DEFAULT_DENOISE_ENGINE
+        denoise_engine: str = DEFAULT_DENOISE_ENGINE,
+        long_audio_minutes: float = DEFAULT_LONG_AUDIO_MINUTES,
+        max_segment_minutes: float = DEFAULT_MAX_SEGMENT_MINUTES
     ) -> Dict:
         """
         音声ファイルを文字起こし
@@ -831,6 +1203,9 @@ class FasterWhisperTranscriber:
             noise_reduce_amount: ノイズ除去の強度（0.0-1.0）
             denoise_engine: ノイズ除去エンジン。既定の noisereduce は従来どおり。
                 re-use / re-use-laughter を指定した場合のみ speech.cpp の RE-USE を使う
+            long_audio_minutes: この分数を超える音声は発話区間ごとに分割して
+                逐次文字起こしし、メモリ使用量を抑える。0で無効
+            max_segment_minutes: 分割処理における1処理単位の上限（分）
 
         Returns:
             文字起こし結果の辞書
@@ -871,6 +1246,39 @@ class FasterWhisperTranscriber:
         temp_file = None
 
         try:
+            # 長いファイルは発話区間ごとに分割して逐次処理し、
+            # 全体をメモリに展開する前処理（ノーマライズ・ノイズ除去）を避ける
+            duration_sec = probe_duration_sec(audio_path)
+            if should_use_segmented_mode(duration_sec, long_audio_minutes):
+                return self._transcribe_segmented(
+                    audio_path,
+                    duration_sec,
+                    language=language,
+                    task=task,
+                    beam_size=beam_size,
+                    best_of=best_of,
+                    patience=patience,
+                    length_penalty=length_penalty,
+                    temperature=temperature,
+                    compression_ratio_threshold=compression_ratio_threshold,
+                    log_prob_threshold=log_prob_threshold,
+                    no_speech_threshold=no_speech_threshold,
+                    initial_prompt=initial_prompt,
+                    hotwords=hotwords,
+                    condition_on_previous_text=condition_on_previous_text,
+                    word_timestamps=word_timestamps,
+                    vad_filter=vad_filter,
+                    vad_parameters=vad_parameters,
+                    vad_auto_threshold=vad_auto_threshold,
+                    use_reuse=use_reuse,
+                    denoise_engine=denoise_engine,
+                    normalize=normalize,
+                    gain_db=gain_db,
+                    denoise=denoise,
+                    noise_reduce_amount=noise_reduce_amount,
+                    max_segment_minutes=max_segment_minutes,
+                )
+
             # RE-USE によるノイズ除去（明示指定時のみ）
             if use_reuse:
                 enhance_temp_dir = tempfile.mkdtemp(prefix="reuse_enhance_")
@@ -1691,7 +2099,24 @@ def main():
         default=1,
         help='並列ワーカー数 (default: 1)'
     )
-    
+
+    parser.add_argument(
+        '--long_audio_minutes',
+        type=float,
+        default=DEFAULT_LONG_AUDIO_MINUTES,
+        help='この分数を超える音声は発話区間ごとに分割して逐次文字起こしし、'
+             'メモリ使用量を抑える。0で無効 '
+             f'(default: {DEFAULT_LONG_AUDIO_MINUTES})'
+    )
+
+    parser.add_argument(
+        '--max_segment_minutes',
+        type=float,
+        default=DEFAULT_MAX_SEGMENT_MINUTES,
+        help='分割処理における1処理単位の上限（分）'
+             f'(default: {DEFAULT_MAX_SEGMENT_MINUTES})'
+    )
+
     args = parser.parse_args()
 
     try:
@@ -1786,7 +2211,9 @@ def main():
             denoise=args.denoise,
             noise_reduce_amount=args.noise_reduce_amount,
             denoise_engine=args.denoise_engine,
-            no_speech_threshold=args.no_speech_threshold
+            no_speech_threshold=args.no_speech_threshold,
+            long_audio_minutes=args.long_audio_minutes,
+            max_segment_minutes=args.max_segment_minutes
         )
         transcribe_time = time.time() - transcribe_start
 
