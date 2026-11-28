@@ -34,7 +34,8 @@ export class AvailabilityAnalyzer {
     durationMinutes: number,
     businessHoursOnly: boolean,
     skipHolidays: boolean,
-    holidays?: Set<string>
+    holidays?: Set<string>,
+    bufferMinutes = 0
   ): TimeSlot[] {
     return findCommonAvailableSlots(
       availabilityResults,
@@ -43,7 +44,8 @@ export class AvailabilityAnalyzer {
       durationMinutes,
       businessHoursOnly,
       skipHolidays,
-      holidays
+      holidays,
+      bufferMinutes
     );
   }
 

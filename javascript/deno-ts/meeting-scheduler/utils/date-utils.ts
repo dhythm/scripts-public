@@ -190,6 +190,15 @@ export function generateTimeSlots(
   return slots;
 }
 
+/** 予定の前後を bufferMinutes 分だけ忙しい時間に広げる。0 以下ならそのまま返す。 */
+export function expandBusySlots(slots: TimeSlot[], bufferMinutes: number): TimeSlot[] {
+  if (bufferMinutes <= 0) return slots;
+  return slots.map((slot) => ({
+    start: addMinutes(slot.start, -bufferMinutes),
+    end: addMinutes(slot.end, bufferMinutes),
+  }));
+}
+
 export function isSlotAvailable(
   slot: TimeSlot,
   busySlots: TimeSlot[]
@@ -208,7 +217,8 @@ export function findCommonAvailableSlots(
   durationMinutes: number,
   businessHoursOnly = false,
   skipHolidays = false,
-  holidays?: Set<string>
+  holidays?: Set<string>,
+  bufferMinutes = 0
 ): TimeSlot[] {
   const allSlots = generateTimeSlots(
     start,
@@ -221,7 +231,7 @@ export function findCommonAvailableSlots(
   
   return allSlots.filter(slot => 
     availabilityResults.every(result => 
-      isSlotAvailable(slot, result.busySlots)
+      isSlotAvailable(slot, expandBusySlots(result.busySlots, bufferMinutes))
     )
   );
 }
@@ -233,12 +243,13 @@ export function findRawAvailableSlots(
   businessHoursOnly = false,
   minDurationMinutes?: number,
   skipHolidays = false,
-  holidays?: Set<string>
+  holidays?: Set<string>,
+  bufferMinutes = 0
 ): TimeSlot[] {
-  // 全ての忙しい時間を統合
+  // 全ての忙しい時間を統合（指定があれば前後に余裕を足してから）
   const allBusySlots: TimeSlot[] = [];
   for (const result of availabilityResults) {
-    allBusySlots.push(...result.busySlots);
+    allBusySlots.push(...expandBusySlots(result.busySlots, bufferMinutes));
   }
 
   if (skipHolidays && holidays && holidays.size > 0) {

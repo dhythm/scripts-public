@@ -47,6 +47,7 @@ async function main() {
       console.log(`  参加者: ${options.participants.length}人`);
       console.log(`  営業時間のみ: ${options.businessHoursOnly}`);
       console.log(`  祝日除外: ${skipHolidaysEnabled}`);
+      console.log(`  前後の余裕: ${options.bufferMinutes}分`);
       console.log(`  OpenAI使用: ${options.useOpenAI}`);
     }
 
@@ -163,7 +164,8 @@ async function main() {
         options.businessHoursOnly,
         minDuration,
         skipHolidaysEnabled,
-        holidaySet
+        holidaySet,
+        options.bufferMinutes
       );
       
       if (options.verbose) {
@@ -183,7 +185,8 @@ async function main() {
         options.duration,
         options.businessHoursOnly,
         skipHolidaysEnabled,
-        holidaySet
+        holidaySet,
+        options.bufferMinutes
       );
 
       if (options.verbose) {

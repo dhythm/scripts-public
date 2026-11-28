@@ -155,6 +155,7 @@ deno task meeting \
 | `--text-no-index` | テキスト出力で先頭の番号を非表示 | true |
 | `--show-index` | テキスト出力で先頭の番号を表示 | false |
 | `--include-holidays` | 日本の祝日を含める | false |
+| `-b, --buffer` | 予定の前後に空ける余裕（分）。15 なら 13:00-14:00 の予定に対し 12:45 までと 14:15 以降だけを候補にする | 0 |
 | `-v, --verbose` | 詳細ログ表示 | false |
 
 ### 環境変数（.envファイル）

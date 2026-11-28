@@ -18,6 +18,7 @@ export function parseCliArgs(args: string[]): CliOptions {
     minDuration: 30, // デフォルト30分
     textNoIndex: true,
     skipHolidays: true,
+    bufferMinutes: 0,
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -128,6 +129,16 @@ export function parseCliArgs(args: string[]): CliOptions {
         }
         break;
 
+      case "--buffer":
+      case "-b": {
+        const raw = args[++i];
+        if (raw === undefined || !/^\d+$/.test(raw)) {
+          throw new Error("--buffer は0以上の分数を指定してください（例: --buffer 15）");
+        }
+        options.bufferMinutes = parseInt(raw, 10);
+        break;
+      }
+
       case "--help":
       case "-h":
         printHelp();
@@ -233,6 +244,8 @@ function printHelp(): void {
   -e, --end <日時>           検索終了日時 (例: 2024-01-22T18:00:00)
   -d, --duration <分>        会議の長さ（分単位、デフォルト: 60）
   -m, --min-duration <分>    最小会議時間（--raw-slots時に使用）
+  -b, --buffer <分>          予定の前後に空ける余裕。15 なら 13:00-14:00 の予定に対し
+                              12:45 までと 14:15 以降だけを候補にする（デフォルト: 0）
   -p, --participant <情報>   参加者情報 (形式: 名前:email:source[:sourceId])
                               Google: sourceIdはcalendarId（省略時email使用）
                               HubSpot: sourceIdはmeeting-link（必須）
@@ -281,6 +294,9 @@ function printHelp(): void {
 
   # 60分以上の空き時間のみ表示
   ./app.ts -p "鈴木:suzuki@example.com:google" --raw-slots -m 60
+
+  # 予定の前後15分は候補にしない
+  ./app.ts -p "田中:tanaka@example.com:google" --buffer 15
 
 参加者CSVファイル形式:
   # コメント行
